@@ -188,8 +188,6 @@ namespace CtrLibrary.Bcres
                 {
                     //Set the world matrix as inverted
                     var bn = skeleton.Bones[i];
-                    bn.UpdateMatrices();
-
                     var mat = GetWorldTransform(skeleton.Bones, bn);
                     Matrix4x4.Invert(mat, out Matrix4x4 inverted);
                     skinningMatrices[i] = inverted;
@@ -261,8 +259,37 @@ namespace CtrLibrary.Bcres
             foreach (var mesh in model.Meshes)
                 ConvertMesh(scene, mesh, gfxModel, skinningMatrices, settings);
 
+            CopyMeshSettings(model, gfxModel, parent);
+
             gfxModel.ToH3D();
             return gfxModel;
+        }
+
+        //Keeps the mesh node name, visibility and priority of the meshes being replaced.
+        static void CopyMeshSettings(IOModel model, GfxModel gfxModel, GfxModel parent)
+        {
+            //Skip meshes that are empty
+            var iomeshes = model.Meshes.Where(x => x.Vertices.Count > 0 && x.Polygons.Sum(p => p.Indicies.Count) > 0).ToList();
+            for (int i = 0; i < gfxModel.Meshes.Count && i < iomeshes.Count; i++)
+            {
+                string name = iomeshes[i].Name;
+                // Check for Mesh#, use index for original mesh target
+                if (!name.StartsWith("Mesh") || !int.TryParse(name.Substring(4), out int index))
+                    continue;
+
+                if (index < 0 || index >= parent.Meshes.Count)
+                    continue;
+
+                var mesh = gfxModel.Meshes[i];
+                var original = parent.Meshes[index];
+                if (gfxModel.Materials[mesh.MaterialIndex].Name != parent.Materials[original.MaterialIndex].Name)
+                    continue;
+
+                mesh.MeshNodeName = original.MeshNodeName;
+                mesh.MeshNodeIndex = original.MeshNodeIndex;
+                mesh.RenderPriority = original.RenderPriority;
+                mesh.IsVisible = original.IsVisible;
+            }
         }
 
         //Gets a bone in world space
@@ -390,7 +417,10 @@ namespace CtrLibrary.Bcres
             Console.WriteLine("VertexStride " + vertexBuffer.VertexStride);
 
             //Calculate bounding box
-            CalculateBounding(ref gfxShape, iomesh);
+            var positions = boneList.Count == 1 ?
+                vertices.Select(x => new Vector3(x.Position.X, x.Position.Y, x.Position.Z)) :
+                iomesh.Vertices.Select(x => x.Position);
+            CalculateBounding(ref gfxShape, positions.ToList());
 
             //Create a default normal set if one is not present
             if (settings.ImportNormals && !vertexBuffer.Attributes.Any(x => x.AttrName == PICAAttributeName.Normal))
@@ -486,43 +516,20 @@ namespace CtrLibrary.Bcres
             attributePos.Scale = GetScale(smallest, largest);
         }
 
-        static void CalculateBounding(ref GfxShape gfxShape, IOMesh iomesh)
+        static void CalculateBounding(ref GfxShape gfxShape, List<Vector3> positions)
         {
             //Calculate AABB
-            float minX = float.MaxValue;
-            float minY = float.MaxValue;
-            float minZ = float.MaxValue;
-            float maxX = float.MinValue;
-            float maxY = float.MinValue;
-            float maxZ = float.MinValue;
-
-            for (int i = 0; i < iomesh.Vertices.Count; i++)
+            Vector3 min = new Vector3(float.MaxValue);
+            Vector3 max = new Vector3(float.MinValue);
+            foreach (var position in positions)
             {
-                minX = Math.Min(minX, iomesh.Vertices[i].Position.X);
-                minY = Math.Min(minY, iomesh.Vertices[i].Position.Y);
-                minZ = Math.Min(minZ, iomesh.Vertices[i].Position.Z);
-                maxX = Math.Max(maxX, iomesh.Vertices[i].Position.X);
-                maxY = Math.Max(maxY, iomesh.Vertices[i].Position.Y);
-                maxZ = Math.Max(maxZ, iomesh.Vertices[i].Position.Z);
+                min = Vector3.Min(min, position);
+                max = Vector3.Max(max, position);
             }
 
-            Vector3 max = new Vector3(maxX, maxY, maxZ);
-            Vector3 min = new Vector3(minX, minY, minZ);
-
-            //Extend + center
-            float xxMax = GetExtent(max.X, min.X);
-            float yyMax = GetExtent(max.Y, min.Y);
-            float zzMax = GetExtent(max.Z, min.Z);
-            Vector3 extend = new Vector3(xxMax, yyMax, zzMax);
-
-            gfxShape.BoundingBox.Center = min + ((max - min) / 2);
-            gfxShape.BoundingBox.Size = extend;
-            gfxShape.BoundingBox.Orientation = new SPICA.Math3D.Matrix3x3(Matrix4x4.CreateTranslation(gfxShape.BoundingBox.Center));
-        }
-
-        private static float GetExtent(float max, float min)
-        {
-            return (float)Math.Max(Math.Sqrt(max * max), Math.Sqrt(min * min));
+            gfxShape.BoundingBox.Center = (min + max) / 2;
+            gfxShape.BoundingBox.Size = max - min;
+            gfxShape.BoundingBox.Orientation = new SPICA.Math3D.Matrix3x3(Matrix4x4.Identity);
         }
 
         static List<GfxSubMesh> GenerateSubMeshes(GfxModel gfxModel, IOMesh mesh, IOPolygon poly,

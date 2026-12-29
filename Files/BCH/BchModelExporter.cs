@@ -93,7 +93,7 @@ namespace CtrLibrary.Files.BCH
 
                 IOMesh iomesh = new()
                 {
-                    Name = $"Mesh{iomodel.Meshes.Count}",
+                    Name = $"Mesh{model.Meshes.IndexOf(mesh)}",
                 };
                 iomodel.Meshes.Add(iomesh);
 
@@ -186,7 +186,7 @@ namespace CtrLibrary.Files.BCH
                             Y = vertex.Position.Y,
                             Z = vertex.Position.Z
                         },
-                        Normal = new System.Numerics.Vector3()
+                        Normal = float.IsNaN(vertex.Normal.X) ? System.Numerics.Vector3.UnitX : new System.Numerics.Vector3()
                         {
                             X = vertex.Normal.X,
                             Y = vertex.Normal.Y,
