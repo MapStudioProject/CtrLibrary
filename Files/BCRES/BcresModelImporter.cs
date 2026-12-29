@@ -404,7 +404,7 @@ namespace CtrLibrary.Bcres
             vertexBuffer.Type = GfxVertexBufferType.Interleaved;
             //Total stride for all the attributes
 
-            CalculatePositionScaleOffset(attributes.FirstOrDefault(), gfxShape, iomesh);
+            CalculatePositionScaleOffset(attributes.FirstOrDefault(), gfxShape, vertices);
 
             vertexBuffer.Attributes.AddRange(attributes);
             vertexBuffer.VertexStride = VerticesConverter.CalculateStride(attributes.Select(x => x.ToPICAAttribute()), true);
@@ -471,49 +471,19 @@ namespace CtrLibrary.Bcres
             gfxModel.Shapes.Add(gfxShape);
         }
 
-        static void CalculatePositionScaleOffset(GfxAttribute attributePos, GfxShape shape, IOMesh iomesh)
+        static void CalculatePositionScaleOffset(GfxAttribute attributePos, GfxShape shape, PICAVertex[] vertices)
         {
             //Only calculate scale/offset when not a float
             if (attributePos.Format == GfxGLDataType.GL_FLOAT)
                 return;
 
-            //Calculate AABB
-            float minX = float.MaxValue;
-            float minY = float.MaxValue;
-            float minZ = float.MaxValue;
-            float maxX = float.MinValue;
-            float maxY = float.MinValue;
-            float maxZ = float.MinValue;
-
-            for (int i = 0; i < iomesh.Vertices.Count; i++)
-            {
-                minX = Math.Min(minX, iomesh.Vertices[i].Position.X);
-                minY = Math.Min(minY, iomesh.Vertices[i].Position.Y);
-                minZ = Math.Min(minZ, iomesh.Vertices[i].Position.Z);
-                maxX = Math.Max(maxX, iomesh.Vertices[i].Position.X);
-                maxY = Math.Max(maxY, iomesh.Vertices[i].Position.Y);
-                maxZ = Math.Max(maxZ, iomesh.Vertices[i].Position.Z);
-            }
-            
-            //Min/max coordinates
-            Vector3 max = new Vector3(maxX, maxY, maxZ);
-            Vector3 min = new Vector3(minX, minY, minZ);
-            //Get smallest/largest value
-            float smallest = MathF.Min(MathF.Min(min.X, min.Z), min.Y);
-            float largest = MathF.Max(MathF.Max(max.X, max.Z), max.Y);
-            //Precision value by data type
-            float precision = 0.001f;
-
-            //Get the scale by smallest/largest value
-            float GetScale(float minV, float maxV)
-            {
-                var nvalues = 1 + MathF.Ceiling((maxV - minV) / (2 * precision));
-                var n = MathF.Ceiling(MathF.Log2(nvalues));
-                return (maxV - minV) / (MathF.Pow(2, n) - 1);
-            }
+            //Scale so the largest coordinate fits the data type
+            float largest = vertices.Max(x => MathF.Max(MathF.Abs(x.Position.X),
+                                MathF.Max(MathF.Abs(x.Position.Y), MathF.Abs(x.Position.Z))));
+            float maxValue = attributePos.Format == GfxGLDataType.GL_SHORT ? short.MaxValue : sbyte.MaxValue;
 
             shape.PositionOffset = new Vector3();
-            attributePos.Scale = GetScale(smallest, largest);
+            attributePos.Scale = largest > 0 ? largest / maxValue : 1.0f;
         }
 
         static void CalculateBounding(ref GfxShape gfxShape, List<Vector3> positions)
@@ -950,8 +920,12 @@ namespace CtrLibrary.Bcres
             int offset = 0;
             foreach (var att in attributes)
             {
+                //Align to the component size like the vertex buffer is written
+                int size = GetStride(att.Format);
+                offset = (offset + size - 1) / size * size;
+
                 att.Offset = offset;
-                offset += (int)(att.Elements * GetStride(att.Format));
+                offset += att.Elements * size;
             }
 
             return attributes;
