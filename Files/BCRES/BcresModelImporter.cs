@@ -680,7 +680,9 @@ namespace CtrLibrary.Bcres
 
             //Clip data (.div file)
             var clipData = settings.DivFile;
-            clipData.Shapes.Add(new CDAB.Shape());
+            //Ensure we have atleast one shape
+            if (clipData.Shapes.Count == 0)
+                clipData.Shapes.Add(new CDAB.Shape());
 
             //Stream per mesh
             CDAB.MeshStream streamData = new CDAB.MeshStream();
