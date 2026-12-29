@@ -22,6 +22,9 @@ namespace CtrLibrary.Bch
 {
     internal class BchModelImporter
     {
+        //The mbn format only stores 2 bone indices/weights per vertex
+        const int MbnMaxInfluences = 2;
+
         public static H3DModel Import(string filePath, BCH bchWrapper, H3DModel parent, CtrImportSettings settings)
         {
             //Load the .dae/.fbx/.obj into a scene object for importing data.
@@ -189,7 +192,9 @@ namespace CtrLibrary.Bch
             {
                 for (int v = 0; v < iomesh.Vertices.Count; v++)
                 {
-                    if (settings.LimitSkinCount || iomesh.Vertices[v].Envelope.Weights.Count > 4)
+                    if (settings.UseSingleAttributeBuffer && iomesh.Vertices[v].Envelope.Weights.Count > MbnMaxInfluences)
+                        iomesh.Vertices[v].Envelope.LimtSkinCount(MbnMaxInfluences);
+                    else if (settings.LimitSkinCount || iomesh.Vertices[v].Envelope.Weights.Count > 4)
                         iomesh.Vertices[v].Envelope.LimtSkinCount(settings.SkinCountLimit);
                     iomesh.Vertices[v].Envelope.NormalizeByteType(settings.BoneWeights.Scale);
 
@@ -274,7 +279,8 @@ namespace CtrLibrary.Bch
                 //Skinning
                 mesh.Skinning = H3DMeshSkinning.Mixed;
 
-                CalculatePositionScaleOffset(attributes.FirstOrDefault(), mesh, iomesh);
+                //Position scale is fitted once for the whole shared buffer after all vertices are known
+                mesh.PositionOffset = Vector4.Zero;
 
                 //Attributes
                 mesh.Attributes = attributes;
@@ -282,14 +288,19 @@ namespace CtrLibrary.Bch
                 mesh.MaterialIndex = 0;
                 mesh.VertexStride = vertexStride;
 
-                PICAVertex[] vertices = GetPICAVertices(iomesh.Vertices, skinningMatrices, h3dModel, skinningCount == 1).ToArray();
+                //Source vertices. Every polygon is remapped against this untouched list
+                PICAVertex[] sourceVertices = GetPICAVertices(iomesh.Vertices, skinningMatrices, h3dModel, skinningCount == 1).ToArray();
+                //Remapped vertices of all polygons in this mesh
+                List<PICAVertex> vertices = new List<PICAVertex>();
 
                 //Generate sub meshes.
                 //Very important that this is called before the raw buffer is created
                 foreach (var poly in iomesh.Polygons)
                 {
-                    //Generates the sub meshes representing the face data
-                    var subMeshes = GenerateSubMeshes(h3dModel, iomesh, poly, skinningCount, singleBindIndex, ref vertices, 16, vertexID);
+                    PICAVertex[] polyVertices = sourceVertices;
+                    //Indices are offset by the global vertex list and the vertices added by previous polygons
+                    var subMeshes = GenerateSubMeshes(h3dModel, iomesh, poly, skinningCount, singleBindIndex, ref polyVertices, 16, vertexID + vertices.Count);
+                    vertices.AddRange(polyVertices);
                     mesh.SubMeshes.AddRange(subMeshes);
                     //Map the material if one matches from the .dae. 
                     var mat = scene.Materials.FirstOrDefault(x => x.Name == poly.MaterialName);
@@ -307,7 +318,9 @@ namespace CtrLibrary.Bch
                 verts.AddRange(vertices);
 
                 //Increase vertex ID used for the index buffer as it uses one global list
-                vertexID += vertices.Length;
+                vertexID += vertices.Count;
+                if (vertexID > ushort.MaxValue + 1)
+                    throw new InvalidOperationException($"Single vertex buffer has {vertexID} vertices, but indices are limited to 16 bits (65536)!");
 
                 //Check what material gets used and set the mesh layer to what is ideal
                 mesh.Layer = h3dModel.Materials[mesh.MaterialIndex].MaterialParams.RenderLayer;
@@ -321,6 +334,21 @@ namespace CtrLibrary.Bch
                 mesh.MetaData = new H3DMetaData();
                 mesh.UpdateBoolUniforms(h3dModel.Materials[mesh.MaterialIndex], settings.IsPokemon, settings.IsSmash3DS);
             }
+            //Unused influence slots must not reference a bone
+            for (int i = 0; i < verts.Count; i++)
+            {
+                var vert = verts[i];
+                for (int j = 0; j < MbnMaxInfluences; j++)
+                {
+                    if (vert.Weights[j] == 0)
+                        vert.Indices[j] = 0;
+                }
+                verts[i] = vert;
+            }
+
+            //Make sure the positions of all meshes fit into the shared position format
+            FitPositionScale(attributes, verts);
+
             //Lastly go through each mesh and make sure the indices use the single vertex list
             var vertexBuffer = VerticesConverter.GetBuffer(verts, attributes, vertexStride);
 
@@ -395,7 +423,9 @@ namespace CtrLibrary.Bch
             CalculatePositionScaleOffset(attributes.FirstOrDefault(), mesh, iomesh);
 
             //Convert attributes into pica attributes for conversion into a buffer
-            PICAVertex[] vertices = GetPICAVertices(iomesh.Vertices, skinningMatrices, h3dModel, skinningCount == 1).ToArray();
+            //Every polygon is remapped against the untouched source list, results are collected in meshVertices
+            PICAVertex[] sourceVertices = GetPICAVertices(iomesh.Vertices, skinningMatrices, h3dModel, skinningCount == 1).ToArray();
+            List<PICAVertex> meshVertices = new List<PICAVertex>();
 
             //Skinning
             mesh.Skinning = H3DMeshSkinning.Mixed;
@@ -412,7 +442,9 @@ namespace CtrLibrary.Bch
             foreach (var poly in iomesh.Polygons)
             {
                 //Generates the sub meshes representing the face data
-                var subMeshes = GenerateSubMeshes(h3dModel, iomesh, poly, skinningCount, singleBindIndex, ref vertices);
+                PICAVertex[] polyVertices = sourceVertices;
+                var subMeshes = GenerateSubMeshes(h3dModel, iomesh, poly, skinningCount, singleBindIndex, ref polyVertices, 16, meshVertices.Count);
+                meshVertices.AddRange(polyVertices);
                 mesh.SubMeshes.AddRange(subMeshes);
                 //Map the material if one matches from the .dae. 
                 var mat = scene.Materials.FirstOrDefault(x => x.Name == poly.MaterialName);
@@ -431,7 +463,7 @@ namespace CtrLibrary.Bch
             mesh.Layer = h3dModel.Materials[mesh.MaterialIndex].MaterialParams.RenderLayer;
 
             mesh.VertexStride = VerticesConverter.CalculateStride(attributes);
-            mesh.RawBuffer = VerticesConverter.GetBuffer(vertices, attributes, mesh.VertexStride);
+            mesh.RawBuffer = VerticesConverter.GetBuffer(meshVertices.ToArray(), attributes, mesh.VertexStride);
 
             Console.WriteLine($"stride {mesh.VertexStride}");
 
@@ -739,6 +771,34 @@ namespace CtrLibrary.Bch
             return subMeshes;
         }
 
+        //Makes sure all positions fit into the position attribute format of a shared buffer.
+        static void FitPositionScale(List<PICAAttribute> attributes, List<PICAVertex> verts)
+        {
+            int index = attributes.FindIndex(x => x.Name == PICAAttributeName.Position);
+            if (index == -1)
+                return;
+
+            var attr = attributes[index];
+            float limit;
+            switch (attr.Format)
+            {
+                case PICAAttributeFormat.Short: limit = short.MaxValue; break;
+                case PICAAttributeFormat.Byte: limit = sbyte.MaxValue; break;
+                default: return; //Float needs no scale. Ubyte cannot hold negative values anyways.
+            }
+
+            float maxAbs = 0;
+            foreach (var v in verts)
+                maxAbs = MathF.Max(maxAbs, MathF.Max(MathF.Abs(v.Position.X), MathF.Max(MathF.Abs(v.Position.Y), MathF.Abs(v.Position.Z))));
+
+            float scale = attr.Scale > 0 ? attr.Scale : 0.001f;
+            if (maxAbs / scale > limit)
+                scale = maxAbs / limit;
+
+            attr.Scale = scale;
+            attributes[index] = attr;
+        }
+
         //Generates a single skin count for single buffer attributes
         static int GetMaxSkinCount(List<IOMesh> meshes)
         {
@@ -746,7 +806,9 @@ namespace CtrLibrary.Bch
         }
 
         //Generates a single list of attributes for all meshes
-        //This is required for smash 3ds with mbn generating
+        //This is required for smash 3ds with mbn generating.
+        //The mbn format does not store the element count, only the name/format/scale, so it only supports:
+        //Position (3), Normal (3), TexCoord0/1 (2), Color (4), BoneIndex (2) and BoneWeight (2)
         static List<PICAAttribute> CreateSingleBufferAttributes(List<IOMesh> meshes, int skinningCount, CtrImportSettings settings)
         {
             List<PICAAttribute> attributes = new List<PICAAttribute>();
@@ -769,8 +831,8 @@ namespace CtrLibrary.Bch
                     Scale = settings.Normal.Scale,
                 });
             }
-            //Texture coordinates (supports up to 3)
-            for (int i = 0; i < 3; i++)
+            //Texture coordinates (mbn supports up to 2)
+            for (int i = 0; i < 2; i++)
             {
                 if (meshes.Any(x => x.HasUVSet(i)))
                 {
@@ -783,21 +845,15 @@ namespace CtrLibrary.Bch
                     });
                 }
             }
-            //Tangents for lighting
+            if (meshes.Any(x => x.HasUVSet(2)))
+                Console.WriteLine("Warning: mbn does not support a 3rd UV set. It will be skipped.");
             if (settings.ImportTangents)
-            {
-                attributes.Add(new PICAAttribute()
-                {
-                    Elements = 3,
-                    Format = settings.Tangents.Format,
-                    Name = PICAAttributeName.Tangent,
-                    Scale = settings.Tangents.Scale,
-                });
-            }
+                Console.WriteLine("Warning: mbn does not support tangents. They will be skipped.");
+
             //Vertex colors
             if (settings.ImportVertexColors && meshes.Any(x => x.HasColorSet(0)))
             {
-                var format = settings.BoneWeights.Format;
+                var format = settings.Colors.Format;
                 if (format == PICAAttributeFormat.Byte)
                     format = PICAAttributeFormat.Ubyte;
 
@@ -809,36 +865,31 @@ namespace CtrLibrary.Bch
                     Scale = settings.Colors.Scale,
                 });
             }
-            //Use bone indices for rigging
-            if (meshes.Any(x => x.HasEnvelopes()) && skinningCount > 0)
+            //Bone indices and weights are always present with 2 elements, even for rigid meshes.
+            //All meshes share one layout and the element count cannot be stored in the mbn.
+            var indformat = settings.BoneIndices.Format;
+            if (indformat == PICAAttributeFormat.Byte)
+                indformat = PICAAttributeFormat.Ubyte;
+
+            attributes.Add(new PICAAttribute()
             {
-                var indformat = settings.BoneIndices.Format;
-                if (indformat == PICAAttributeFormat.Byte)
-                    indformat = PICAAttributeFormat.Ubyte;
+                Elements = MbnMaxInfluences,
+                Format = indformat,
+                Name = PICAAttributeName.BoneIndex,
+                Scale = settings.BoneIndices.Scale,
+            });
 
-                attributes.Add(new PICAAttribute()
-                {
-                    Elements = skinningCount,
-                    Format = indformat,
-                    Name = PICAAttributeName.BoneIndex,
-                    Scale = settings.BoneIndices.Scale,
-                });
-                //Skinning over 1 uses weights for blending
-                if (skinningCount > 1)
-                {
-                    var format = settings.BoneWeights.Format;
-                    if (format == PICAAttributeFormat.Byte)
-                        format = PICAAttributeFormat.Ubyte;
+            var weightFormat = settings.BoneWeights.Format;
+            if (weightFormat == PICAAttributeFormat.Byte)
+                weightFormat = PICAAttributeFormat.Ubyte;
 
-                    attributes.Add(new PICAAttribute()
-                    {
-                        Elements = skinningCount,
-                        Format = format,
-                        Name = PICAAttributeName.BoneWeight,
-                        Scale = settings.BoneWeights.Scale,
-                    });
-                }
-            }
+            attributes.Add(new PICAAttribute()
+            {
+                Elements = MbnMaxInfluences,
+                Format = weightFormat,
+                Name = PICAAttributeName.BoneWeight,
+                Scale = settings.BoneWeights.Scale,
+            });
             return attributes;
         }
 
@@ -892,7 +943,7 @@ namespace CtrLibrary.Bch
             //Vertex colors
             if (settings.ImportVertexColors && mesh.HasColorSet(0))
             {
-                var format = settings.BoneWeights.Format;
+                var format = settings.Colors.Format;
                 if (format == PICAAttributeFormat.Byte)
                     format = PICAAttributeFormat.Ubyte;
 
